@@ -124,8 +124,14 @@ function srtToVtt(srt) {
 }
 async function fetchOpenSubtitle(fileId, env) {
   const r=await fetch('https://api.opensubtitles.com/api/v1/download',{method:'POST',headers:{'Api-Key':env.OPENSUBTITLES_API_KEY,'User-Agent':APP,'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({file_id:Number(fileId),sub_format:'srt'})});
-  const d=await r.json().catch(()=>({})); if(!r.ok||!d.link)throw new Error(`OpenSubtitles download HTTP ${r.status}`);
-  const f=await fetch(d.link);if(!f.ok)throw new Error('Falha ao obter ficheiro OpenSubtitles.');return f;
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok||!d.link) {
+    const detail = [d.message, d.remaining !== undefined ? `downloads restantes: ${d.remaining}` : null, d.reset_time ? `renova em: ${d.reset_time}` : null].filter(Boolean).join(' — ');
+    throw new Error(`OpenSubtitles download HTTP ${r.status}${detail ? ': ' + detail : ''}`);
+  }
+  const f=await fetch(d.link);
+  if(!f.ok)throw new Error(`Falha ao obter ficheiro OpenSubtitles (HTTP ${f.status}).`);
+  return f;
 }
 async function fetchSubdl(nid,fid,env){const r=await fetch(`https://dl.subdl.com/subtitle/${encodeURIComponent(nid)}/${encodeURIComponent(fid)}`,{headers:{'x-api-key':env.SUBDL_API_KEY}});if(!r.ok)throw new Error(`SubDL HTTP ${r.status}`);return r;}
 async function searchOS(imdb,type,season,episode,origin,env){const p=new URLSearchParams({imdb_id:imdb,languages:'en'});if(type==='series'&&season&&episode){p.set('season_number',season);p.set('episode_number',episode);}const r=await fetch(`https://api.opensubtitles.com/api/v1/subtitles?${p}`,{headers:{'Api-Key':env.OPENSUBTITLES_API_KEY,'User-Agent':APP,'Accept':'application/json'}});const b=await r.json().catch(()=>({}));if(!r.ok)return {count:0,error:`OpenSubtitles HTTP ${r.status}`,items:[]};const items=[];for(const x of (b.data||[])){const a=x.attributes||{};if(String(a.language).toLowerCase()!=='en')continue;for(const f of(a.files||[])){if(!f.file_id)continue;const label=a.release||a.feature_details?.title||'OpenSubtitles';items.push({id:`opensubs-${f.file_id}`,lang:'eng',label:`English — OpenSubtitles — ${label}`,url:`${origin}/file/os/${f.file_id}`},{id:`pt-pt-os-${f.file_id}`,lang:'por',label:`Português (Portugal) — tradução automática — OpenSubtitles — ${label}`,url:`${origin}/translate/os/${f.file_id}.vtt`});}}return {count:items.length,items};}
