@@ -60,18 +60,18 @@ async function translateSrt(srt, env) {
     const original=cues[i].text.join(' ').replace(/\\s+/g,' ').trim();
     if(original) pending.push({i, original});
   }
-  // Uma chamada de IA traduz várias falas. Os timecodes ficam sempre fora do modelo.
-  // Cada fala ocupa uma linha; validamos a quantidade antes de aplicar o resultado.
+  // Separador simples de pontuação, fora dos timecodes. Uma chamada por grupo.
+  const separator=' ===== ';
   const batchSize=24;
   for(let p=0;p<pending.length;p+=batchSize){
     const batch=pending.slice(p,p+batchSize);
-    const input=batch.map(x=>x.original).join('\\n');
+    const input=batch.map(x=>x.original).join(separator);
     const output=await translateChunk(input,env);
-    const lines=output.replace(/\\r/g,'').split('\\n').map(x=>x.trim()).filter(Boolean);
-    if(lines.length!==batch.length){
-      throw new Error('O tradutor alterou a separação das falas. A legenda original foi preservada; tenta novamente.');
+    const parts=output.split(/\\s*=====+\\s*/).map(x=>x.trim()).filter(Boolean);
+    if(parts.length!==batch.length){
+      throw new Error('O modelo não preservou o separador das falas. A legenda original foi preservada.');
     }
-    for(let j=0;j<batch.length;j++) cues[batch[j].i].text=[lines[j]];
+    for(let j=0;j<batch.length;j++) cues[batch[j].i].text=[parts[j]];
   }
   return cues.map(c=>[...c.before,...c.text].join('\\n')).join('\\n\\n')+'\\n';
 }
