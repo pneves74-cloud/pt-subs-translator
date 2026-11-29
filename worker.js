@@ -1,0 +1,74 @@
+const CORS = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,OPTIONS', 'Cache-Control': 'no-store' };
+const json = (data, status=200) => new Response(JSON.stringify(data), {status, headers:{...CORS,'Content-Type':'application/json; charset=utf-8'}});
+const text = (body, status=200) => new Response(body, {status, headers:{...CORS,'Content-Type':'text/plain; charset=utf-8'}});
+const APP = 'PTSubsTranslator v0.7.0';
+
+function findZipSrt(buf) {
+  const v = new DataView(buf);
+  let eocd = -1;
+  for (let i = buf.byteLength - 22; i >= Math.max(0, buf.byteLength - 65558); i--) if (v.getUint32(i, true) === 0x06054b50) { eocd=i; break; }
+  if (eocd < 0) throw new Error('ZIP inválido.');
+  const count = v.getUint16(eocd + 10, true);
+  let p = v.getUint32(eocd + 16, true);
+  let chosen = null;
+  for (let i=0; i<count; i++) {
+    if (v.getUint32(p, true) !== 0x02014b50) break;
+    const method=v.getUint16(p+10,true), csize=v.getUint32(p+20,true), nlen=v.getUint16(p+28,true), elen=v.getUint16(p+30,true), clen=v.getUint16(p+32,true), offset=v.getUint32(p+42,true);
+    const name=new TextDecoder().decode(new Uint8Array(buf,p+46,nlen));
+    if (/\.(srt|vtt)$/i.test(name) && !name.startsWith('__MACOSX/')) { chosen={method,csize,offset,name}; if (/\.srt$/i.test(name)) break; }
+    p += 46+nlen+elen+clen;
+  }
+  if (!chosen) throw new Error('O ZIP não contém SRT/VTT.');
+  const q=chosen.offset;
+  if (v.getUint32(q,true)!==0x04034b50) throw new Error('ZIP local inválido.');
+  const start=q+30+v.getUint16(q+26,true)+v.getUint16(q+28,true);
+  const bytes=new Uint8Array(buf,start,chosen.csize);
+  if (chosen.method===0) return new TextDecoder('utf-8').decode(bytes).replace(/^\uFEFF/,'');
+  if (chosen.method!==8) throw new Error('Método ZIP não suportado.');
+  return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).text().then(s=>s.replace(/^\uFEFF/,''));
+}
+async function decodeSubtitle(response) {
+  const ab=await response.arrayBuffer();
+  const b=new Uint8Array(ab);
+  if (b[0]===0x50 && b[1]===0x4b) return await findZipSrt(ab);
+  let s=new TextDecoder('utf-8').decode(b);
+  if (s.includes('\uFFFD')) s=new TextDecoder('windows-1252').decode(b);
+  return s.replace(/^\uFEFF/,'');
+}
+function parseSrt(src) {
+  const blocks=src.replace(/\r/g,'').trim().split(/\n{2,}/), cues=[];
+  for (const block of blocks) { const lines=block.split('\n'); const ti=lines.findIndex(x=>/\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}/.test(x)); if(ti>=0)cues.push({before:lines.slice(0,ti+1),text:lines.slice(ti+1)}); }
+  if(!cues.length) throw new Error('A legenda não parece estar em formato SRT.'); return cues;
+}
+function googleParts(data) { if(!Array.isArray(data)||!Array.isArray(data[0])) throw new Error('Resposta inesperada do tradutor.'); return data[0].map(x=>Array.isArray(x)?(x[0]||''):'').join(''); }
+async function translateChunk(input) {
+  const u=new URL('https://translate.googleapis.com/translate_a/single');
+  u.search=new URLSearchParams({client:'gtx',sl:'en',tl:'pt-PT',dt:'t',q:input});
+  const r=await fetch(u,{headers:{'User-Agent':'Mozilla/5.0 PTSubsTranslator/0.7.0'}});
+  if(!r.ok) throw new Error(`Tradutor indisponível (HTTP ${r.status}).`);
+  return googleParts(await r.json());
+}
+async function translateSrt(srt) {
+  if(srt.length>130000) throw new Error('Legenda demasiado grande para o plano gratuito.');
+  const cues=parseSrt(srt); let group=[], size=0, groups=[];
+  for(let i=0;i<cues.length;i++){const t=cues[i].text.join('\n'); if(!t.trim())continue; const part=t+`\n\nPTSUBSCUE${String(i).padStart(7,'0')}END\n\n`; if(group.length&&size+part.length>1900){groups.push(group);group=[];size=0;} group.push({i,part});size+=part.length;}
+  if(group.length)groups.push(group);
+  for(const g of groups){const out=await translateChunk(g.map(x=>x.part).join(''));const re=/([\s\S]*?)\s*PTSUBSCUE(\d{7})END\s*/g;let m,seen=0;while((m=re.exec(out))!==null){const ix=Number(m[2]);if(!g.some(x=>x.i===ix))continue;cues[ix].text=m[1].trim().split('\n');seen++;}if(seen!==g.length)throw new Error('O tradutor alterou marcadores internos; tenta novamente.');}
+  return cues.map(c=>[...c.before,...c.text].join('\n')).join('\n\n')+'\n';
+}
+async function fetchOpenSubtitle(fileId, env) {
+  const r=await fetch('https://api.opensubtitles.com/api/v1/download',{method:'POST',headers:{'Api-Key':env.OPENSUBTITLES_API_KEY,'User-Agent':APP,'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({file_id:Number(fileId),sub_format:'srt'})});
+  const d=await r.json().catch(()=>({})); if(!r.ok||!d.link)throw new Error(`OpenSubtitles download HTTP ${r.status}`);
+  const f=await fetch(d.link);if(!f.ok)throw new Error('Falha ao obter ficheiro OpenSubtitles.');return f;
+}
+async function fetchSubdl(nid,fid,env){const r=await fetch(`https://dl.subdl.com/subtitle/${encodeURIComponent(nid)}/${encodeURIComponent(fid)}`,{headers:{'x-api-key':env.SUBDL_API_KEY}});if(!r.ok)throw new Error(`SubDL HTTP ${r.status}`);return r;}
+async function searchOS(imdb,type,season,episode,origin,env){const p=new URLSearchParams({imdb_id:imdb,languages:'en'});if(type==='series'&&season&&episode){p.set('season_number',season);p.set('episode_number',episode);}const r=await fetch(`https://api.opensubtitles.com/api/v1/subtitles?${p}`,{headers:{'Api-Key':env.OPENSUBTITLES_API_KEY,'User-Agent':APP,'Accept':'application/json'}});const b=await r.json().catch(()=>({}));if(!r.ok)return {count:0,error:`OpenSubtitles HTTP ${r.status}`,items:[]};const items=[];for(const x of (b.data||[])){const a=x.attributes||{};if(String(a.language).toLowerCase()!=='en')continue;for(const f of(a.files||[])){if(!f.file_id)continue;const label=a.release||a.feature_details?.title||'OpenSubtitles';items.push({id:`opensubs-${f.file_id}`,lang:'eng',label:`English — OpenSubtitles — ${label}`,url:`${origin}/file/os/${f.file_id}`},{id:`pt-pt-os-${f.file_id}`,lang:'por',label:`Português (Portugal) — tradução automática — OpenSubtitles — ${label}`,url:`${origin}/translate/os/${f.file_id}`});}}return {count:items.length,items};}
+async function searchSubDL(imdb,type,season,episode,origin,env){const p=new URLSearchParams({imdb_id:imdb,type:type==='movie'?'movie':'tv',languages:'en',unpack:'1'});if(type==='series'&&season&&episode){p.set('season',season);p.set('episode',episode);}const r=await fetch(`https://api.subdl.com/api/v2/subtitles/search?${p}`,{headers:{Authorization:`Bearer ${env.SUBDL_API_KEY}`}});const b=await r.json().catch(()=>({}));if(!r.ok)return {count:0,error:`SubDL HTTP ${r.status}`,items:[]};const items=[];for(const rec of(b.subtitles||[])){for(const f of(rec.unpack_files||[])){if(!['en','eng','english'].includes(String(f.language||'').toLowerCase()))continue;let u;try{u=new URL(f.url||'','https://dl.subdl.com');}catch{continue;}if(u.hostname!=='dl.subdl.com'||u.protocol!=='https:')continue;const z=u.pathname.split('/').filter(Boolean);if(z.length<3||z[0]!=='subtitle')continue;const n=rec.n_id||z[1], fid=z[2], label=f.release_name||f.name||rec.release_name||'Legenda';items.push({id:`subdl-${n}-${fid}`,lang:'eng',label:`English — SubDL — ${label}`,url:`${origin}/file/subdl/${n}/${fid}`},{id:`pt-pt-subdl-${n}-${fid}`,lang:'por',label:`Português (Portugal) — tradução automática — SubDL — ${label}`,url:`${origin}/translate/subdl/${n}/${fid}`});}}return {count:items.length,items};}
+export default { async fetch(request,env,ctx){if(request.method==='OPTIONS')return new Response(null,{headers:CORS});const u=new URL(request.url),path=u.pathname;
+  if(path==='/manifest.json')return json({id:'pt.pneves.pt-subs-translator',version:'0.7.0',name:'PT Subs Translator',description:'Pesquisa e traduz legendas para português de Portugal através do SubDL e OpenSubtitles.',resources:[{name:'subtitles',types:['movie','series'],idPrefixes:['tt']}],types:['movie','series'],catalogs:[],idPrefixes:['tt'],behaviorHints:{configurable:false,configurationRequired:false}});
+  const m=path.match(/^\/subtitles\/(movie|series)\/(.+)\.json$/);if(m){const type=m[1],parts=decodeURIComponent(m[2]).split(':'),imdb=parts[0],season=parts[1]||null,episode=parts[2]||null;if(!/^tt\d+$/.test(imdb))return json({subtitles:[],error:'ID IMDb inválido.'});const results=[],diagnostic={};if(env.OPENSUBTITLES_API_KEY){try{const x=await searchOS(imdb,type,season,episode,u.origin,env);results.push(...x.items);diagnostic.opensubtitles={count:x.count,error:x.error||null};}catch{diagnostic.opensubtitles={count:0,error:'Falha de ligação ao OpenSubtitles.'};}}else diagnostic.opensubtitles={count:0,error:'OPENSUBTITLES_API_KEY não configurada.'};if(env.SUBDL_API_KEY){try{const x=await searchSubDL(imdb,type,season,episode,u.origin,env);results.push(...x.items);diagnostic.subdl={count:x.count,error:x.error||null};}catch{diagnostic.subdl={count:0,error:'Falha de ligação ao SubDL.'};}}else diagnostic.subdl={count:0,error:'SUBDL_API_KEY não configurada.'};return json({subtitles:results.slice(0,40),diagnostic:{...diagnostic,translation:'pt-PT automática; cache Cloudflare Cache API; serviço público sujeito a disponibilidade'}});}
+  const fm=path.match(/^\/file\/os\/(\d+)$/);if(fm){try{return new Response(await (await fetchOpenSubtitle(fm[1],env)).arrayBuffer(),{headers:{...CORS,'Content-Type':'text/plain; charset=utf-8'}});}catch(e){return text(e.message,502);}}
+  const sm=path.match(/^\/file\/subdl\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);if(sm){try{const r=await fetchSubdl(sm[1],sm[2],env);return new Response(await r.arrayBuffer(),{headers:{...CORS,'Content-Type':r.headers.get('content-type')||'application/octet-stream'}});}catch(e){return text(e.message,502);}}
+  const tm=path.match(/^\/translate\/(os)\/(\d+)$/);const ts=path.match(/^\/translate\/subdl\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+)$/);if(tm||ts){const key=tm?`os-${tm[2]}`:`subdl-${ts[1]}-${ts[2]}`;const cacheUrl=new URL(`/__cache/${key}`,u.origin);const cache= caches.default;const hit=await cache.match(cacheUrl);if(hit)return hit;try{const source=tm?await fetchOpenSubtitle(tm[2],env):await fetchSubdl(ts[1],ts[2],env);const srt=await decodeSubtitle(source);const translated=await translateSrt(srt);const response=text(translated);const cacheCopy=new Response(translated,{headers:{...CORS,'Content-Type':'text/plain; charset=utf-8','Cache-Control':'public, max-age=86400'}});ctx.waitUntil(cache.put(cacheUrl,cacheCopy));return response;}catch(e){return text(`Falha na tradução: ${e.message}`,502);}}
+  if(path==='/')return text('PT Subs Translator 0.7.0 — Worker ativo.');return text('Rota não encontrada.',404);
+}};
