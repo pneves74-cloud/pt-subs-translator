@@ -57,24 +57,23 @@ async function translateSrt(srt, env) {
   const cues=parseSrt(srt);
   const pending=[];
   for(let i=0;i<cues.length;i++){
-    const original=cues[i].text.join('\n');
-    if(original.trim()) pending.push({i, original});
+    const original=cues[i].text.join(' ').replace(/\\s+/g,' ').trim();
+    if(original) pending.push({i, original});
   }
-  // Traduz cada bloco de fala isoladamente: nenhum marcador técnico é enviado
-  // ao modelo, pelo que os números e timecodes permanecem sempre no código.
-  const batchSize=8;
+  // Uma chamada de IA traduz várias falas. Os timecodes ficam sempre fora do modelo.
+  // Cada fala ocupa uma linha; validamos a quantidade antes de aplicar o resultado.
+  const batchSize=24;
   for(let p=0;p<pending.length;p+=batchSize){
     const batch=pending.slice(p,p+batchSize);
-    const translated=await Promise.all(batch.map(async item=>{
-      const result=await translateChunk(item.original,env);
-      return {i:item.i,text:result.trim()};
-    }));
-    for(const item of translated){
-      if(!item.text) throw new Error('O tradutor devolveu uma fala vazia.');
-      cues[item.i].text=item.text.split('\n');
+    const input=batch.map(x=>x.original).join('\\n');
+    const output=await translateChunk(input,env);
+    const lines=output.replace(/\\r/g,'').split('\\n').map(x=>x.trim()).filter(Boolean);
+    if(lines.length!==batch.length){
+      throw new Error('O tradutor alterou a separação das falas. A legenda original foi preservada; tenta novamente.');
     }
+    for(let j=0;j<batch.length;j++) cues[batch[j].i].text=[lines[j]];
   }
-  return cues.map(c=>[...c.before,...c.text].join('\n')).join('\n\n')+'\n';
+  return cues.map(c=>[...c.before,...c.text].join('\\n')).join('\\n\\n')+'\\n';
 }
 async function fetchOpenSubtitle(fileId, env) {
   const r=await fetch('https://api.opensubtitles.com/api/v1/download',{method:'POST',headers:{'Api-Key':env.OPENSUBTITLES_API_KEY,'User-Agent':APP,'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify({file_id:Number(fileId),sub_format:'srt'})});
