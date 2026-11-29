@@ -54,10 +54,26 @@ async function translateChunk(input, env) {
 }
 async function translateSrt(srt, env) {
   if(srt.length>130000) throw new Error('Legenda demasiado grande para o plano gratuito.');
-  const cues=parseSrt(srt); let group=[], size=0, groups=[];
-  for(let i=0;i<cues.length;i++){const t=cues[i].text.join('\n'); if(!t.trim())continue; const part=t+`\n\nPTSUBSCUE${String(i).padStart(7,'0')}END\n\n`; if(group.length&&size+part.length>1900){groups.push(group);group=[];size=0;} group.push({i,part});size+=part.length;}
-  if(group.length)groups.push(group);
-  for(const g of groups){const out=await translateChunk(g.map(x=>x.part).join(''), env);const re=/([\s\S]*?)\s*PTSUBSCUE(\d{7})END\s*/g;let m,seen=0;while((m=re.exec(out))!==null){const ix=Number(m[2]);if(!g.some(x=>x.i===ix))continue;cues[ix].text=m[1].trim().split('\n');seen++;}if(seen!==g.length)throw new Error('O tradutor alterou marcadores internos; tenta novamente.');}
+  const cues=parseSrt(srt);
+  const pending=[];
+  for(let i=0;i<cues.length;i++){
+    const original=cues[i].text.join('\n');
+    if(original.trim()) pending.push({i, original});
+  }
+  // Traduz cada bloco de fala isoladamente: nenhum marcador técnico é enviado
+  // ao modelo, pelo que os números e timecodes permanecem sempre no código.
+  const batchSize=8;
+  for(let p=0;p<pending.length;p+=batchSize){
+    const batch=pending.slice(p,p+batchSize);
+    const translated=await Promise.all(batch.map(async item=>{
+      const result=await translateChunk(item.original,env);
+      return {i:item.i,text:result.trim()};
+    }));
+    for(const item of translated){
+      if(!item.text) throw new Error('O tradutor devolveu uma fala vazia.');
+      cues[item.i].text=item.text.split('\n');
+    }
+  }
   return cues.map(c=>[...c.before,...c.text].join('\n')).join('\n\n')+'\n';
 }
 async function fetchOpenSubtitle(fileId, env) {
